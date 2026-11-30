@@ -29,7 +29,7 @@ Every primitive is a sequence of straight TCP segments in the world frame. Each 
 follows a minimum-jerk time profile (peak speed = the segment's speed limit), streamed at
 100 Hz as TCP targets to the arm controller: inverse kinematics with collision avoidance
 (off during contact segments), then joint impedance control on the robot at 1 kHz. The
-TCP speed is capped at 0.03 m/s. Tracking is within a few millimetres at rest; during
+TCP speed is capped at 0.05 m/s. Tracking is within a few millimetres at rest; during
 motion the arm may lag the commanded path slightly. `tcp_cmd` and `tcp_meas` in each
 response show both.
 
