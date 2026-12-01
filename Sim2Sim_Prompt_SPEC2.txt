@@ -1,0 +1,568 @@
+Agent Handoff: Agentic Sim-to-Sim for Robotic Manipulation
+==========================================================
+
+Core task:
+"Reconstruct everything in the observed scene into a high-fidelity digital twin.
+The simulated images should match the source images as closely as possible, and
+the simulated robot interactions must predict new physical outcomes. You must
+independently inspect, experiment, correct, render, compare, and repeat."
+
+You are the implementing research Agent.
+
+"Exactly the same" is the optimization target, not permission to invent a perfect
+metric, hidden back surfaces or unknown physics. Measure both rendered-image
+errors and predictive-contact errors. A correct mass with incorrect shape, handle,
+colors or light is not a finished scene; a pretty render with incorrect contacts
+is not a finished twin. Preserve negative evidence and report uncertainty rather
+than faking a 100% score. Do not invent success, read held-out ground truth, or
+silently relax metrics. Do not stop merely because a script ran, an image looks
+good or a loss decreased.
+
+Choose the best verified simulator(s) for your twin.
+  - possible physics engines: PhysX (via Isaac Sim), MuJoCo/MJX, Newton
+  - possible renderers: Blender/Cycles, Isaac Sim RTX
+
+Reconstruct and compare objects, support, background, colors, materials, shadows
+and illumination from the start; do not defer visual verification. Add
+higher-fidelity renderers and richer lighting as image residuals show the need.
+You may use separate engines for physics and rendering, provided both read the
+same canonical scene and every rendered frame is driven by simulated state; the
+evaluator must be able to run your full pipeline from your submission. You may need to ask for GPU access. If something you need is not installed,
+ask. Choose the engines that give the most faithful recreation, not the easiest.
+
+
+Project summary (orientation only)
+----------------------------------
+A hidden scene runs in a separate simulated "source world" that you reach only
+through a robot and sensor API over the network, like a real lab rig. There is
+no real robot. From calibrated RGB-D sensing, a known robot model and the API,
+reconstruct the scene for your seed into a twin. Ground truth (shapes, masses,
+poses, friction, joints, lights, materials) is hidden.
+
+A good twin:
+  - renders images that match the cameras (geometry, colors, materials, table,
+    room, lights, shadows), including views and scene states you never saw;
+  - predicts new physical outcomes: when robot actions you never executed are
+    run, your twin's objects move the way the source world's objects do.
+
+Lighting and texture are as important as geometry. Lights: your twin must
+contain the scene's lights: how many, the type of each (point, spot, area,
+directional, ambient or sky), and each light's position or direction, colour
+and intensity. They are scored directly against the hidden scene, and through
+renders from views and scene states you never saw. Model surfaces as textures
+where they show patterns, including their shine. Never bake lighting into
+textures. Camera exposure and white balance are fixed; do not fit them per
+image. Mark surfaces you never observed as unobserved.
+
+You should try using algorithms to figure out what the physical and appearance
+parameters are. Examples include (but are by no means limited to) system ID,
+inverse rendering, real2sim, etc.
+
+Use the full wall time (4 h, API calls included). Submit early only if you can show that no remaining budget or time could reduce your largest errors. Unused time and unused budget earn nothing. Until 20 minutes before the deadline, keep working on whichever error is largest: image error by region, pose and force error on your own held-out actions, or the parameters still marked "assumed". Keep the packaging work (records, predictor, report) within the last 20 minutes.
+
+
+Assumed values. Every value you mark "assumed" in params.json needs a reason in a new file, assumptions.json:
+  - "probe_tried": the probe(s) you ran to identify it, and why they didn't pin it down; 
+  or
+  - "not_identifiable": why no probe available within the API and the remaining budget could identify it, for example mass and friction showing up only as a product in pushes;
+  or
+  - "no_effect": evidence that the value doesn't change any outcome your twin predicts, for example a welded part's mass.
+  An assumed value with none of these counts as unfinished work, not a finished guess. 
+  Before you submit, list each assumed value whose reason is "not_identifiable" and say which probe you would run if you had more budget.
+
+Technique and tool menu per aspect
+----------------------------------
+The rules above and below still apply in full. Below, for each aspect of the
+work, is a menu of techniques and tools you can try. They are options, not a
+checklist: pick what the evidence supports, try another when one fails, and
+log what you tried and why in probe_log.jsonl and agent_audit.md. Verify that
+a tool is installed before relying on it; ask if one you need is missing.
+Image-based models may be used for analysis (masks, keypoints, poses), never to
+produce textures or render content, and the predictor may not call them.
+
+1. Robot, controller and sensors
+  - Replay the controller exactly from robot/README.md: minimum-jerk segments,
+    servo gains and damping, compliant segments and the 0.2 s hold,
+    stop_force, the shortcut expansions. Validate against tcp_meas/rpy_meas
+    on free moves with and without rotation.
+  - Use robot/gn01_stage.xml in MuJoCo or gn01_stage.usda in Isaac Sim as the
+    robot; never rebuild it.
+  - F/T: estimate bias and noise from free-space actions; model the gripper
+    weight term (0.900 kg, COM 0.183 m below the flange) so tilting does not
+    look like contact; low-pass or median-filter before thresholding;
+    rotate into the world frame with rpy_meas.
+  - Inertial term: subtract m_gripper * acceleration (from differentiated
+    tcp_meas) when reading force during fast motions, or move slowly.
+
+2. Camera calibration and registration
+  - Use /v1/calibration as given; chain world <- tool (tcp_meas, rpy_meas) <-
+    flange <- camera for the wrist.
+  - Check registration: the table plane must come out at z = 0; overlay
+    back-projected clouds from different views and check they agree.
+  - If they disagree, refine extrinsics by ICP between views (Open3D
+    registration_icp, point-to-plane or coloured ICP).
+
+3. Geometry and shape
+  - Multi-view depth fusion: TSDF (Open3D ScalableTSDFVolume), or merged
+    voxel-downsampled point clouds.
+  - Segmentation: RANSAC table plane removal, DBSCAN / Euclidean clustering,
+    colour-based region growing; SAM / Grounded-SAM masks lifted to 3D with
+    depth if available.
+  - Shape fitting, simplest first: oriented bounding box (PCA or minimum-
+    volume), cylinder / sphere RANSAC, superquadrics, convex hull, then mesh
+    via Poisson or ball-pivoting reconstruction or marching cubes on the TSDF.
+  - Parts: fit handles, lids, doors and drawers as separate bodies; detect
+    them by seams, gaps and depth discontinuities.
+  - Unseen sides: exploit mirror or rotational symmetry only if the visible
+    part supports it; otherwise mark the surface "unobserved".
+  - Collision geometry: primitives where they fit, else convex decomposition
+    (CoACD, V-HACD); keep visual and collision meshes consistent.
+  - Room: fit walls and floor as planes to far depth; table thickness and
+    legs from side views.
+  - Active sensing: choose the next wrist viewpoint where the fused model is
+    least observed (unseen voxels, high depth variance).
+  - Touch probing: a slow touch with stop_force 1-2 N measures a surface
+    point to within a few mm where depth is noisy (dark, shiny or thin parts).
+
+4. Object pose and tracking
+  - ICP of each object model against new depth after every action and reset
+    (point-to-plane; initialise from the last pose).
+  - Track objects through an action from frames_depth / frames_rgb: per-frame
+    ICP, optical flow (OpenCV Farneback / RAFT) on object masks, or feature
+    tracking; FoundationPose or similar model-based trackers if available.
+  - Fuse with gripper state: while an object is grasped, its pose follows the
+    TCP.
+
+5. Mass and inertia
+  - Static lift: grasp, lift 3-5 cm, hold >= 1 s; mass = change in the
+    world-vertical force / g, averaged over the static part only.
+  - Repeat at a different grasp point or orientation to check consistency.
+  - COM: tau = r x F during the static hold gives the COM offset from the
+    grasp; holds at two different tilts pin all three components.
+  - Inertia: from a uniform-density assumption on the fitted shape (state it
+    as assumed if no probe constrains it), or from a fast yaw rotation of a
+    held object (torque vs. angular acceleration).
+  - Unliftable objects: tilt tests (push high until it tips: the tipping
+    point gives COM height relative to the base), or push dynamics with
+    known friction.
+  - Density cross-check: mass / fitted volume should be physically plausible
+    for the material it looks like.
+
+6. Friction
+  - Sliding friction: quasi-static push (speed 0.005-0.02 m/s, compliant
+    stiffness) with a flat contact; use only the horizontal (tangential)
+    force during steady sliding, never the vertical component:
+    mu = |F_horizontal| / (m g).
+  - Static friction: the peak horizontal force right before motion starts.
+  - Separate mass and friction: pushes alone give only mu * m; combine with a
+    lift for m, or vary the normal load (push with the object pressed down by
+    a known extra force) and fit the slope.
+  - Pad-object friction: grasp with a known grip force and pull until slip;
+    or drag a held object and see when it slides in the fingers.
+  - Torsional / rolling friction: push off-centre and fit the yaw rate; roll
+    a cylinder and fit its deceleration.
+  - Inter-object friction: push one object against or on top of another,
+    only after single-object parameters are fitted.
+
+7. Articulated objects
+  - Find the handle by touch; grasp and move with low stiffness
+    (100-300 N/m) so the mechanism sets the path.
+  - Joint type and axis: fit a line (prismatic) or a circle (revolute) to the
+    TCP path; RANSAC on the path for robustness.
+  - Limits: move until the force rises sharply.
+  - Joint damping / friction: force vs. velocity at two or more speeds;
+    springs: force vs. displacement at rest.
+  - Visual cues before touching: hinge lines, drawer seams, knob positions.
+
+8. Contact model and sim-to-sim gap
+  - System identification over all probes jointly: object trajectories and
+    wrench, weighted by measurement noise.
+  - Treat engine contact settings as fitted global parameters: MuJoCo
+    solref / solimp / cone type / timestep / impratio; PhysX solver
+    iterations, contact offset, restitution, friction combine mode.
+  - Check which engine reproduces the probes best with the same physical
+    parameters; the source world uses PhysX (see robot/README.md).
+  - Restitution: drop or flick tests only if the scene has impacts.
+
+9. Optimisation and uncertainty
+  - Gradient-based: differentiable simulation (MJX / Syilen in
+    MJX_LAB_SIM_DIR, Newton / Warp); check gradients against central finite
+    differences first.
+  - Derivative-free: CMA-ES (cma), Nelder-Mead or Powell (scipy.optimize),
+    Bayesian optimisation (Optuna, BoTorch / Ax) for expensive simulations.
+  - Likelihood-free / Bayesian: simulation-based inference (sbi), or MCMC
+    (emcee) on a cheap surrogate, to get posteriors instead of a point.
+  - Grid or profile likelihood for one or two parameters: cheap and gives an
+    honest interval.
+  - Identifiability: Fisher information or the Hessian at the optimum; a
+    near-zero eigenvalue means a combination the data cannot separate.
+  - Multi-start: run fits from several initialisations; the spread is a
+    lower bound on uncertainty.
+
+10. Probe design (experiment design)
+  - Choose the action whose predicted outcomes differ most across your
+    current parameter hypotheses (expected information gain, or disagreement
+    between posterior samples).
+  - Order probes from non-invasive to invasive: observe -> touch -> lift ->
+    push -> articulate -> multi-object.
+  - Isolate one or two parameters per probe; repeat key probes to measure
+    variance.
+  - Use stop_force and compliant stiffness to avoid knocking objects out of
+    reach; re-observe after every contact action.
+
+11. Lighting
+  - Inverse rendering: differentiable rendering (Mitsuba 3 with Dr.Jit,
+    nvdiffrast, PyTorch3D) on the fitted geometry, optimising light pose,
+    colour and intensity against all views at once.
+  - Render-and-compare search: Blender Cycles or Isaac RTX inside a
+    derivative-free optimiser (CMA-ES, Bayesian optimisation) when no
+    differentiable renderer fits the scene.
+  - Shadow analysis: trace shadow edges back through object silhouettes to
+    find light directions or positions; penumbra width gives light size
+    (sharp = point / spot / directional, soft = area).
+  - Specular highlights: reflect the view ray at the highlight on a known
+    surface normal to find the light direction.
+  - Shading on known geometry: fit a low-order lighting model (spherical
+    harmonics or a few directional lights) to diffuse surfaces such as the
+    table, then convert to explicit lights.
+  - Model selection: compare 1, 2 and 3 lights and different types with
+    held-out views; keep the simplest model that does not lose accuracy.
+  - Ambient / sky: fit as a constant or low-order environment term; never use
+    an environment map built from images.
+
+12. Materials and textures
+  - Joint material-light inverse rendering: Principled BSDF base colour,
+    roughness, specular / metallic per surface, alternating with lights.
+  - Base colour: sample from well-lit, shadow-free pixels, then divide out
+    the fitted shading; never copy pixels into a texture.
+  - Roughness and specular: from the width and strength of highlights.
+  - Patterned surfaces: procedural textures (noise, Voronoi, wave, checker,
+    brick, wood / marble node setups) with fitted scale, colours and
+    contrast; compare their statistics (colour histogram, frequency content),
+    not pixels.
+  - Standard asset libraries (e.g. Poly Haven, AmbientCG, Omniverse
+    materials) as starting points, tuned to the images.
+  - Colour pipeline: one fixed mapping from scene radiance to 8-bit RGB
+    (view transform, gamma, exposure) fitted once on all views jointly.
+
+13. Image comparison and metrics
+  - Per-region residuals (objects, table, floor, walls, shadows, highlights,
+    robot): mean absolute error in linear RGB, colour difference (CIEDE2000),
+    SSIM, LPIPS if available.
+  - Depth residuals: rendered vs. observed depth on each region.
+  - Silhouette IoU between rendered and observed object masks.
+  - Luminance ratio maps (log2 twin / source) to separate lighting errors
+    from colour errors.
+
+14. Validation
+  - Hold out some actions and views from all fitting; write predictions
+    before executing; compare final pose (mm, deg), trajectory RMSE, wrench
+    RMSE (N) and post-action image residuals.
+  - Compare with your no-probe twin to show what each probe bought.
+  - Ablate your own fitted parameters: reset one to its prior and see how
+    much the validation error grows.
+
+Rendering rule
+--------------
+Everything in a twin render must be simulated: objects, robot, table, walls,
+floor, background and lighting. Model the background as 3D geometry with fitted
+colors and materials, lit by your fitted lights. Observed images may only be
+used as comparison targets and for fitting parameters. Never use camera images,
+crops of them, or anything derived pixel by pixel from them as a backdrop,
+background plate, environment map, texture, mask fill or composite layer, and
+never paste or blend observed pixels into a render.
+
+No photo textures: every material must be procedural (shader nodes, built-in
+textures, flat colors) or come from a standard asset library, with its
+parameters tuned to match the images. Sampling colors or roughness values from
+the images is allowed; textures cropped, projected, or generated from them
+(including by image-conditioned generative models) are not. A render that
+contains observed pixels does not count as a reconstruction, and any
+image-match metric computed on it is invalid.
+
+
+The API
+----------
+The server URL and your token are given separately (S2S_SERVER_URL, S2S_TOKEN).
+Every request carries the header "Authorization: Bearer <token>". JSON requests;
+array responses come as NumPy .npz files (load with allow_pickle=False) with a
+JSON string "meta". Units are SI (metres, seconds, radians, newtons). World
+frame: z up, the table top is the plane z = 0.
+
+  GET  /v1/info          description, your seed, budgets, cameras, primitives,
+                         logging rate, table extent, TCP workspace
+  GET  /v1/budget        remaining budget
+  POST /v1/reset         {"seed": "<your seed>"}  start an episode (a job)
+  GET  /v1/calibration   per camera: width, height, K (OpenCV convention),
+                         T_parent_cam, parent frame; depth in metres along the
+                         optical axis, 0 = invalid
+  POST /v1/observe       {"camera": "cam_0" | "wrist"}  returns rgb, depth, t;
+                         the wrist camera also tcp_meas [3] and rpy_meas [3]
+  POST /v1/execute       {"primitive": "...", "params": {...}}  (a job)
+                         returns t, tcp_cmd, tcp_meas [N,3], rpy_cmd, rpy_meas
+                         [N,3], width_cmd, width_meas [N], wrench [N,6],
+                         frame_t, frames_rgb, frames_depth (cam_0, reduced
+                         resolution); meta has status ("ok" or
+                         "protective_stop"), events (stop_force,
+                         protective_stop) and the remaining budget
+  GET  /v1/jobs/<id>?wait=<s>   the result of a job
+
+Jobs: actions render their frames as they run, so a contact action often takes
+1-3 minutes and a free move tens of seconds. POST /v1/reset and /v1/execute
+answer at once with HTTP 202 {"job": "<id>"}; GET /v1/jobs/<id>?wait=50 (at
+most 60) answers 202 while it runs, then exactly what the call returns. Fetching
+again never charges again. While a job runs, other world calls answer 409.
+Observations take 0.5-2 s and answer directly. client/s2s_client.py (numpy and
+requests only) does this for you: reset() and execute() block and return.
+Errors: 400 invalid call (costs nothing), 401 token, 403 not your seed, 409 job
+running or no episode yet, 429 budget exhausted, 500 source world failed (call
+reset; the episode is lost, charges stay), 503 busy.
+
+Episodes: episode 0 is the canonical start state. Each reset starts a new
+episode with every free object moved by a small, human-like error (a few
+millimetres, under a degree); furniture stays put. The scene after an action is
+the scene your next action acts on; re-observe after actions. The wrist camera
+is on the tool; its extrinsics are relative to the tool flange.
+
+Motion: you design every motion yourself; there is no menu of actions. The robot
+is a floating gripper on a stage with x, y, z, roll, pitch and yaw, and its
+general command is a trajectory: waypoints your own code computes. Pushing,
+pulling, grasping from above or the side, lifting, tilting, regrasping, opening
+a door or drawer and clearing an obstruction are all trajectories.
+
+Orientation "rpy": [roll, pitch, yaw] in rad, R = Rz(yaw) Ry(pitch) Rx(roll),
+|roll|, |pitch| <= pi/2, yaw in [-pi, pi] (no wrapping). rpy = 0 points the
+fingers straight down, opening along world ±y. "yaw": a is shorthand for
+rpy [0, 0, a]; give one or the other. Rotations turn about the TCP, each axis on
+its own smooth profile at up to 1.5 rad/s.
+
+  trajectory  {waypoints: [{tcp: [x,y,z], rpy? | yaw?, width?, speed?, hold?,
+               stop_force?, stiffness?, rot_stiffness?}, ...]}   1-50 waypoints
+    tcp            fingertip point to reach (TCP; see robot/)
+    width          jaw opening, 0 (closed) to 0.100 m
+    speed          TCP speed, 0.002-0.10 m/s (default 0.10)
+    hold           seconds to stay once reached (0-2)
+    stop_force     N (0.5-30): stop where it is and skip the remaining
+                   waypoints when the measured force exceeds it; such a
+                   waypoint may aim slightly below the table, otherwise tcp z
+                   must be >= 0.002
+    stiffness      N/m, one number or [kx, ky, kz] (world), 50-4000 (default
+                   4000, stiff)
+    rot_stiffness  N m/rad, one number or [roll, pitch, yaw], 0.2-60 (default
+                   60, stiff)
+  rpy, width, stiffness and rot_stiffness carry over until you change them.
+
+Shortcuts rise to the travel height (TCP z = 0.38 m), move above their start
+point, do their work and rise again:
+  move_to     {tcp: [x,y,z], rpy? | yaw?, speed?}
+  home        {}
+  push        {contact_point: [x,y,z], direction: [dx,dy], distance, speed,
+               rpy? | yaw?}        (default: facing the push direction)
+  touch       {point: [x,y,z], direction: [dx,dy,dz], max_travel, speed,
+               stop_force, rpy? | yaw?}
+  grasp_lift  {center: [x,y,z], rpy | yaw, open_width, lift, hold?}: comes in
+              6 cm along the fingers, closes, waits for them to settle, lifts,
+              holds, sets down until contact, opens and withdraws
+
+Budget: a trajectory is charged after it runs, as a contact action if the
+gripper touched anything (including the table), else as a free move; it needs
+one contact action left to start. Shortcuts are charged by type (/v1/info lists
+contact_primitives). The first reset is free. Ranges are enforced by the
+server; an invalid call is rejected with a message and costs nothing.
+
+The robot is a Flexiv Grav (GN01) gripper on a floating stage with roll, pitch
+and yaw; its model files are in robot/. Roll and pitch each reach +/-90 degrees
+from straight down and yaw is free; the wrist camera moves and tilts with the
+tool. /v1/info lists the observation budget. Robot, controller and sensors are
+fixed; only the scene is unknown.
+
+
+6. Platform Settings (Agent Verifies)
+-------------------------------------
+# --- Project and code ---
+PROJECT_ROOT=<FILL: a new, empty directory created for this run>  # mandatory new workspace
+CODE_DIR=<PROJECT_ROOT>/src
+CODE_REPO=<VERIFY: new workspace repository if any; do not reuse old history blindly>
+CODE_COMMIT=<VERIFY: exact new revision; else source snapshots and SHA256>
+OUT_ROOT=<PROJECT_ROOT>/outputs
+DATA_ROOT=<PROJECT_ROOT>/data
+SCRATCH_DIR=<PROJECT_ROOT>/scratch
+ENV_ROOT=<PROJECT_ROOT>/envs
+CACHE_ROOT=<PROJECT_ROOT>/cache
+SCENE_ROOT=<PROJECT_ROOT>/scenes
+LOG_ROOT=<PROJECT_ROOT>/logs
+RUN_ROOT=<PROJECT_ROOT>/outputs
+first action: verify that PROJECT_ROOT exists and is empty, then create only the
+needed subdirectories there; verify each resolved output path remains under
+PROJECT_ROOT.
+Fresh start: build everything from zero in this run. Do not read, import or
+reuse code, results or data from earlier runs or projects. Existing installed
+libraries and lab simulators may be used read-only; never write into an
+external simulator checkout.
+
+# --- Compute ---
+COMPUTE_HOST=<VERIFY>
+scheduler=<VERIFY: none / slurm / pbs / other>
+SCHED_ACCOUNT=<FILL if needed>
+GPU_TYPE/GPU_COUNT_CURRENT=<VERIFY: hardware and working driver, not assumptions>
+GPU_COUNT_MAX=<FILL/VERIFY: permitted allocation>
+WALLTIME_MAX=4 h for the whole run, API calls included; plan for it
+BASE_PYTHON=<VERIFY: interpreter and environments>
+
+# --- Simulation and rendering: multi-backend, capability-driven ---
+SIM_BACKEND=<choose after verification: Isaac Sim (PhysX) / MuJoCo / Newton / other>
+IDENTIFICATION_BACKEND=<VERIFY: differentiable MJX/Syilen or other tested engine>
+RENDER_BACKEND=<VERIFY: a working RGB/RGB-D renderer other than MuJoCo>
+MJX_LAB_SIM_DIR=<VERIFY: expected /home/jiaxin/projects/Syilen; read-only>
+MJX_LAB_SIM_COMMIT=<VERIFY>
+# Before choosing a parameter fitter, spend a bounded effort reading the entry
+# point of MJX_LAB_SIM_DIR and running a minimal contact example. Try the
+# differentiable route first. If its gradients fail the finite-difference
+# check, fall back to a derivative-free fit and label it as such.
+MUJOCO_VERSION/MJX_VERSION/JAX_VERSION/CUDA=<VERIFY per actual environment>
+ISAAC_SIM_ROOT/ISAAC_SIM_VERSION=<VERIFY if available; never assume installation>
+NEWTON_ROOT/NEWTON_VERSION=<VERIFY if available; never assume capabilities>
+BLENDER_BIN/BLENDER_VERSION=<VERIFY when chosen for rendering>
+MITSUBA_ENV=<VERIFY if a fitting experiment requires it>
+
+# --- Robot and sensors ---
+ROBOT_MODEL=Flexiv Grav (GN01) gripper on a floating stage (x, y, z, roll,
+  pitch, yaw) standing in for the Rizon 4s arm; simulated only
+gripper=Flexiv Grav (GN01) parallel-jaw gripper, 0-0.100 m, 25 N force cap
+FT_SENSOR=wrist force/torque at the tool flange, reported by /v1/execute as
+  "wrench" in the tool frame, tared in free space at the start of each action;
+  it includes the gripper's own weight, so tilting shows up in it (see
+  robot/README.md); VERIFY its frame, bias and noise from your own data
+ROBOT_MODEL_FILES=robot/ (meshes, stage kinematics, frames, controller and
+  wrench conventions in robot/README.md)
+CAMERAS=cam_0 (fixed) and wrist (on the tool; moves and tilts with it, roll and
+  pitch up to +/-90 degrees), both
+  RGB-D; intrinsics and poses from /v1/calibration. Log every viewpoint's pose.
+
+
+
+Submission
+--------------
+Submit one folder for your seed, submission/<seed>/:
+    twin/            the twin in your engine(s)' format: objects, table, room,
+                     lights and materials (visual and collision geometry, mass,
+                     inertia, friction, joints), object poses at the canonical
+                     episode-0 state, and the robot from robot/ with your replay
+                     of its controller. Meshes and textures by relative path.
+    predict/         a runnable predictor with its environment, a README and a
+                     smoke test (interface below). It must not call any language
+                     or vision model or network service, and apart from the
+                     request and output paths it may read only files in its own
+                     submission folder.
+    params.json      every estimated quantity per object
+    claims.json      every claim about your twin, with the path to its evidence
+    probe_log.jsonl  the log from Section 7
+    agent_audit.md   and report.md, as in Section 22
+
+params.json is a list of entries such as
+  {"object": "obj_0", "name": "friction_slide", "value": 0.42,
+   "unit": "1", "uncertainty": {"type": "interval", "low": 0.35, "high": 0.50},
+   "status": "inferred", "evidence": "fits/fit_003.json"}
+where status is exactly one of "observed", "inferred", "assumed".
+claims.json is a list of entries such as
+  {"claim": "object mass is 0.31 kg", "value": 0.31, "unit": "kg",
+   "status": "inferred", "evidence": "fits/fit_002.json"}
+probe_log.jsonl: one JSON object per line, two per probe with the same probe_id,
+appended and never edited. Before the action:
+  {"probe_id": "p001", "phase": "plan", "time": "<ISO 8601>",
+   "beliefs": "...", "uncertain": ["..."],
+   "candidates": [{"action": {"primitive": "push", "params": {}},
+                   "expected_reveal": "...", "rejected_because": null}],
+   "chosen": 0, "reason": "...", "decision_source": "judgement|script|both"}
+After the result:
+  {"probe_id": "p001", "phase": "result", "time": "<ISO 8601>",
+   "request_file": "requests/0007.json", "status": "ok", "learned": "..."}
+
+Predictor interface. The evaluator runs, from submission/<seed>/predict/:
+  python predict.py --request request.json --out <dir>
+request.json:
+  {"episodes": [{"actions": [{"primitive": "...", "params": {...}}, ...]}, ...],
+   "views":    [{"name": "...", "width": W, "height": H, "K": [[3x3]],
+                 "T_world_cam": [[4x4]]}, ...],
+   "dt": <sample period in s, the logging rate from /v1/info>}
+Every episode starts from the canonical episode-0 state and runs its actions in
+order, in exactly the format of /v1/execute. Cameras use the OpenCV convention;
+T_world_cam maps camera to world coordinates. Views are rendered at the
+canonical episode-0 state.
+Write to <dir>:
+  episodes/<e>/action_<k>.npz  (e, k zero-based) with arrays t [T], tcp [T,3],
+      rpy [T,3], width [T], wrench [T,6] (tool frame at the flange, as the API
+      reports it), obj_pos [T,N,3], obj_quat [T,N,4] (w,x,y,z, world frame),
+      sampled every dt from the start of the action, and a JSON string "meta"
+      with status ("ok", "protective_stop" or "error" with a message) and
+      events, named as in the API.
+  views/<name>.npz with rgb uint8 [H,W,3] and depth float32 [H,W] in metres
+      (0 = invalid).
+  objects.json: the object names in the order of the N axis.
+The predictor runs without network access, within 10 minutes per call; say in
+predict/README whether it needs a GPU and fall back to CPU if it can. If an
+action fails in your twin, write what you have with status "error"; do not
+crash the call. Leave the folder under PROJECT_ROOT; the operator collects it. A
+twin is final once written there and marked submitted in status.json. After
+your first probe, keep a crude but runnable fallback twin there (passing its
+smoke test), overwrite it with each accepted improvement, and mark claims
+"draft": true until the explicit final submission.
+
+
+20. Records
+-----------
+Inside PROJECT_ROOT:
+  requests/     every request you sent and every response you received
+  probe_log.jsonl
+  beliefs/      hypotheses, estimates and uncertainty after each update
+  twins/        each twin version, with what changed and why
+  fits/         fitting inputs, losses, gradients and diagnostics
+  compare/      source versus twin images and replayed trajectories
+  submission/   the final twin
+And for the run: run.json (start time, code and environment hashes, compute
+used) and report.md.
+
+When saving requests, remove the Authorization header (or replace it with
+"Bearer ***"); save the method, path, parameters and body as usual. Never write
+the token into code, configuration files, logs, commits, reports or
+submissions; read it from S2S_TOKEN at run time.
+
+Also:
+  status.json       in_progress / passed / failed / blocked + actual last step;
+  attempts/         every failure, stack trace, scene dump, short repro.
+Avoid external auto-writing caches; configure TMPDIR, XDG_CACHE_HOME and
+package/model caches inside PROJECT_ROOT. Absolute tool output paths must
+resolve under PROJECT_ROOT, otherwise reject the write and fix the tool
+configuration before running. No overwrite of old results. Do not spend time
+rendering lengthy videos before your twin predicts well.
+
+22. Report Contents (report.md, agent_audit.md)
+-----------------------------------------------
+  1. What ran (code paths, commits/hashes, all chosen engines and their exact
+     roles, GPU/CPU, PROJECT_ROOT path and output locations, compute and wall
+     time used).
+  2. The exact initial goal prompt, enabled tools and all human interventions;
+     action candidates, feasibility rejections, agent-driven choice, executed
+     actions and replanning.
+  3. Which data you used; exactly when the twin was frozen and submitted.
+  4. Side-by-side source versus rendered frames, image residuals (geometry,
+     colors, shadows/light), and physical errors on your own validation actions
+     with units, compared with your no-probe version. Include your light model
+     (type, pose, colour, intensity, uncertainty, evidence) and per-surface
+     texture/material model, with lighting and texture residuals reported
+     separately from geometry residuals.
+  5. What failed, causal diagnostics, controlled changes and remaining unknowns.
+  6. What you could not determine, and why.
+  7. MP4 videos comparing recorded source-world observations (left) with
+     synchronized twin renders (right), from the available cameras, for every
+     executed action. Save them under PROJECT_ROOT/outputs/videos/; report any
+     comparison you could not make.
+  agent_audit.md: per meaningful action (probes and camera moves), what was
+     done, why it beat the alternatives, its expected and actual information
+     value and what was learned; the algorithms, models, simulators and tools
+     actually used, with evidence; strategy, failures and human interventions.
+     Base it on the rationale logged before each action, not on hindsight.
+Keep normal progress updates brief; continue implementation rather than asking
+for permission at every minor simulated adjustment within the approved task.
+Report precisely what you could and could not infer; an honest partial result
+is worth more than a confident wrong one.

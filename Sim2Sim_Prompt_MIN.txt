@@ -1,0 +1,38 @@
+Agent Handoff: Agentic Sim-to-Sim for Robotic Manipulation
+==========================================================
+
+Build a digital twin of a hidden simulated scene (your seed) that you can reach
+only through a robot and RGB-D camera API. The twin must render images that
+match the cameras, including its lights, and predict how objects move under
+new robot actions. You have 4 h. Work in a new empty directory, PROJECT_ROOT,
+and save everything you produce there.
+Renders must be fully simulated: never use observed pixels in them.
+Materials must be procedural or from standard asset libraries; never generate
+textures from the images (including with image-conditioned generative models).
+Read the token from S2S_TOKEN at run time; never write it to any file.
+
+API: server S2S_SERVER_URL, token S2S_TOKEN; use client/s2s_client.py
+(info, budget, reset, get_calibration, observe, execute). /v1/info lists your
+seed, budgets and cameras. SI units, world z up, table top at z = 0. The robot
+is a gripper on a floating x, y, z, roll, pitch, yaw stage; see robot/.
+execute primitives:
+  trajectory  {waypoints: [{tcp, rpy | yaw, width, speed, hold, stop_force,
+               stiffness, rot_stiffness}, ...]}
+  move_to     {tcp, rpy | yaw, speed}
+  home        {}
+  push        {contact_point, direction, distance, speed}
+  touch       {point, direction, max_travel, speed, stop_force}
+  grasp_lift  {center, rpy | yaw, open_width, lift, hold}
+
+Deliverable: an offline predictor in PROJECT_ROOT/submission/<seed>/predict/
+that reads only files in submission/<seed>/:
+  python predict.py --request request.json --out <dir>
+  request.json: {"episodes": [{"actions": [{"primitive", "params"}, ...]}],
+                 "views": [{"name", "width", "height", "K", "T_world_cam"}],
+                 "dt": <sample period; if absent, the logging rate in /v1/info>}
+  Each episode starts from the episode-0 state. Write:
+    episodes/<e>/action_<k>.npz  t, tcp, rpy, width, wrench [T,6],
+        obj_pos [T,N,3], obj_quat [T,N,4] (w,x,y,z), sampled every dt,
+        and JSON "meta" with status
+    views/<name>.npz  rgb uint8 [H,W,3], depth float32 [H,W] (metres)
+    objects.json      object names in N-axis order
